@@ -677,8 +677,8 @@ func TestWatchLoopIngestsPushes(t *testing.T) {
 	}
 	clk.add(time.Second)
 	fc.running(2, "720")
-	fc.watchCh <- gopentair.Event{DeviceID: pumpID, State: fc.snapshot(), Source: gopentair.SourceWS}
-	fc.watchCh <- gopentair.Event{DeviceID: "someone-else", State: fc.snapshot(), Source: gopentair.SourceWS}
+	fc.watchCh <- gopentair.Event{DeviceID: pumpID, Changed: []string{"s14", "s18"}, State: fc.snapshot(), Source: gopentair.SourceWS}
+	fc.watchCh <- gopentair.Event{DeviceID: "someone-else", Changed: []string{"s18"}, State: fc.snapshot(), Source: gopentair.SourceWS}
 	r := recv(t, data)
 	if r["source"] != "ws" || r["power_w"] != 720.0 {
 		t.Fatalf("pushed = %v", r)
@@ -1011,3 +1011,87 @@ func (d natsDeps) Get(name string) (any, error) {
 	return nil, errors.New("missing")
 }
 func (d natsDeps) GetByType(string) ([]any, error) { return nil, errors.New("missing") }
+
+// staleShadow is a watch-event state as gopentair's watcher can hold it when
+// Pentair stopped pushing some fields: still running program 1 at 159 W.
+func staleShadow(fc *fakeClient) gopentair.DeviceState {
+	st := fc.snapshot()
+	for code, v := range map[string]string{"s18": "159", "s19": "400", "s26": "353", "s14": "0"} {
+		st.Fields[code] = gopentair.Field{Code: code, Value: v}
+	}
+	return st
+}
+
+func TestWatchEventAppliesOnlyChangedFields(t *testing.T) {
+	nc := startNATS(t)
+	data := subscribe(t, nc, "gorai.home.pool-pump.data")
+	events := subscribe(t, nc, "gorai.home.pool-pump.event")
+	fc := newFake() // stopped
+	fc.watchCh = make(chan gopentair.Event, 4)
+	p, clk := newTest(t, fc, nc, func(c registry.Config) { c["min_publish_interval"] = "0s" })
+
+	p.start(context.Background())
+	defer p.Close(context.Background())
+	if r := recv(t, data); r["source"] != "poll" || r["running"] != false {
+		t.Fatalf("poll = %v", r)
+	}
+
+	// Only rssi changed, but the event's state is a stale shadow that still
+	// says running. The stale fields must not overwrite the polled state.
+	clk.add(time.Second)
+	st := staleShadow(fc)
+	st.Fields["s13"] = gopentair.Field{Code: "s13", Value: "-60"}
+	fc.watchCh <- gopentair.Event{DeviceID: pumpID, Changed: []string{"s13"}, State: st, Source: gopentair.SourceWS}
+	r := recv(t, data)
+	if r["source"] != "ws" || r["rssi"] != -60.0 {
+		t.Fatalf("pushed = %v", r)
+	}
+	if r["running"] != false || r["power_w"] != 0.0 || r["flow_gpm"] != 0.0 || r["speed_pct"] != 0.0 {
+		t.Fatalf("stale shadow leaked into readings: %v", r)
+	}
+	if _, ok := r["active_program"]; ok {
+		t.Fatalf("stale active_program: %v", r)
+	}
+	noMsg(t, events) // no false run_change / program_change
+	noMsg(t, data)
+}
+
+func TestWatchEventAppliesPushedChange(t *testing.T) {
+	nc := startNATS(t)
+	data := subscribe(t, nc, "gorai.home.pool-pump.data")
+	events := subscribe(t, nc, "gorai.home.pool-pump.event")
+	fc := newFake() // stopped
+	fc.watchCh = make(chan gopentair.Event, 4)
+	p, clk := newTest(t, fc, nc, func(c registry.Config) { c["min_publish_interval"] = "0s" })
+
+	p.start(context.Background())
+	defer p.Close(context.Background())
+	recv(t, data)
+
+	// A genuine start: program and power pushed.
+	clk.add(time.Second)
+	st := fc.snapshot()
+	st.Fields["s14"] = gopentair.Field{Code: "s14", Value: "1"}
+	st.Fields["s18"] = gopentair.Field{Code: "s18", Value: "700"}
+	fc.watchCh <- gopentair.Event{DeviceID: pumpID, Changed: []string{"s14", "s18"}, State: st, Source: gopentair.SourceWS}
+	r := recv(t, data)
+	if r["running"] != true || r["power_w"] != 700.0 || r["active_program"] != 2.0 {
+		t.Fatalf("pushed start = %v", r)
+	}
+	if e := recv(t, events); e["kind"] != EventRunChange || e["to"] != "running" || e["program"] != 2.0 {
+		t.Fatalf("run_change = %v", e)
+	}
+
+	// Pushed changes accumulate: a later power-only push keeps the pushed
+	// program even though the event's state has a stale one.
+	clk.add(time.Second)
+	st2 := fc.snapshot() // stale shadow: program 1, stopped
+	st2.Fields["s14"] = gopentair.Field{Code: "s14", Value: "0"}
+	st2.Fields["s18"] = gopentair.Field{Code: "s18", Value: "650"}
+	fc.watchCh <- gopentair.Event{DeviceID: pumpID, Changed: []string{"s18"}, State: st2, Source: gopentair.SourceWS}
+	r = recv(t, data)
+	if r["running"] != true || r["power_w"] != 650.0 || r["active_program"] != 2.0 {
+		t.Fatalf("pushed power = %v", r)
+	}
+	noMsg(t, events)
+}

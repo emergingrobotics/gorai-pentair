@@ -11,6 +11,12 @@
 //   - events on gorai.<robot_id>.<name>.event: source_down / source_up,
 //     run_change, program_change and alarm.
 //
+// A push is applied as a delta: only the fields a watch event names as
+// changed are taken from it, onto the last full state (the REST poll's, or the
+// watch's initial snapshot). The watcher's own merged state is not trusted
+// whole, because it never sees the REST poll and goes stale when Pentair does
+// not push a field.
+//
 // Fields the cloud did not report are left out, never sent as 0. Fields whose
 // scale or units are unverified (pressure, remaining time, program schedule
 // fields) are not published. The raw device ID is never published or logged;
@@ -130,6 +136,7 @@ type Pump struct {
 	pending       bool
 	flushTimer    *time.Timer
 	watchSource   string
+	state         *gopentair.DeviceState // last full state; watch events merge onto it
 
 	natsConn   *nats.Conn
 	topic      string
@@ -529,7 +536,7 @@ func (p *Pump) watchLoop(ctx context.Context) {
 			if ev.DeviceID != id {
 				continue
 			}
-			p.ingest(ev.State, ev.Source.String(), false)
+			p.ingestEvent(ev)
 		}
 		if ctx.Err() == nil {
 			p.logger.Warn("watch stream ended, restarting")
@@ -603,6 +610,41 @@ func (p *Pump) poll(ctx context.Context) {
 func (p *Pump) ingest(st gopentair.DeviceState, source string, fromPoll bool) {
 	p.ingestMu.Lock()
 	defer p.ingestMu.Unlock()
+	p.ingestLocked(st, source, fromPoll)
+}
+
+// ingestEvent ingests a watch event as a delta. gopentair's watcher keeps its
+// own shadow state, fed only by pushes and reconnect snapshots, so ev.State
+// can be stale wherever Pentair did not push (it never sees our REST poll).
+// Only the fields named in ev.Changed are taken from it, onto the last full
+// state we have; with no state yet (no poll) ev.State is used as is.
+func (p *Pump) ingestEvent(ev gopentair.Event) {
+	p.ingestMu.Lock()
+	defer p.ingestMu.Unlock()
+	if p.state == nil {
+		p.ingestLocked(ev.State, ev.Source.String(), false)
+		return
+	}
+	st := p.state.Clone()
+	for _, code := range ev.Changed {
+		switch code {
+		case "online":
+			st.Online = ev.State.Online
+		case "alarm":
+			st.Alarm = ev.State.Alarm
+		default:
+			if f, ok := ev.State.Fields[code]; ok {
+				st.Fields[code] = f
+			}
+		}
+	}
+	p.ingestLocked(st, ev.Source.String(), false)
+}
+
+// ingestLocked must hold ingestMu.
+func (p *Pump) ingestLocked(st gopentair.DeviceState, source string, fromPoll bool) {
+	base := st.Clone()
+	p.state = &base
 
 	p.mu.RLock()
 	dev, ref, minPub := p.device, p.ref, p.config.MinPublishInterval
@@ -913,6 +955,7 @@ func (p *Pump) Reconfigure(ctx context.Context, deps resource.Dependencies, conf
 		p.haveState = false
 		p.lastRunning, p.lastAlarm, p.lastProgram = nil, nil, 0
 		p.lastPublished = nil
+		p.state = nil
 	}
 	p.config, p.client, p.device, p.ref, p.connected = cfg, client, dev, refOf(dev), true
 	p.pollErr = nil

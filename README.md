@@ -98,7 +98,8 @@ The component publishes only when the runtime gives it a `nats` dependency;
 ### `gorai.<robot_id>.<name>.data`
 
 Published on every poll (the heartbeat) and on pushed changes. Pushed changes are
-de-duplicated and coalesced to at most one per `min_publish_interval`.
+de-duplicated and coalesced to at most one per `min_publish_interval`. A push only
+updates the fields it reports as changed; everything else comes from the last poll.
 
 | Key | Unit | Notes |
 |---|---|---|
